@@ -617,9 +617,10 @@ contributor[role.type = 'author' and organization.type = 'standards']
 
 The LutaML Path gem provides a simple API for parsing and matching paths.
 
-WARNING: Instance data paths are parsed but not resolved. `Lutaml::Path.parse`
-returns an `InstancePath` carrying the parsed structure; evaluating one against
-model instance data is not yet supported.
+Instance data paths can be resolved against model instances with
+`Lutaml::Path.resolve`, compiled into reusable lenses, viewed and edited with
+`Lutaml::Path.view` / `model.at`, and diffed into patches. See
+<<path-editing>> for the read/write loop.
 
 === How to install
 
@@ -758,6 +759,136 @@ path.match?(["model", "std", "string"])   # => false
 
 These paths can be used to locate elements across UML model hierarchies, making
 it easier to reference and work with model elements programmatically.
+
+[[path-editing]]
+== Path-addressed editing and patches
+
+=== Resolving instance data paths
+
+`Lutaml::Path.resolve(root, path)` resolves an instance path against a
+lutaml-model Serializable instance, a plain Hash, or collections thereof.
+Filters, wildcard segments, and deep wildcards are supported. The root may be
+passed directly or a parsed `InstancePath` may be reused:
+
+[source,ruby]
+----
+require 'lutaml/model'
+require 'lutaml/path'
+
+document = Document.from_json(json_text)
+
+Lutaml::Path.resolve(document, "title")
+Lutaml::Path.resolve(document, "contributor[role.type='publisher'].organization.name")
+Lutaml::Path.resolve(document, "contributor.**[name='ISO']")
+
+path = Lutaml::Path.parse_instance("contributor.role.type")
+Lutaml::Path.resolve(document, path)
+----
+
+=== Compiling paths to lenses
+
+`Lutaml::Path.compile(path)` parses a path once and returns a frozen,
+reusable `Lutaml::Path::Lens`. A lens addresses a single location and can
+read, replace, delete, insert into a collection, or shallow-merge at that
+address:
+
+[source,ruby]
+----
+lens = Lutaml::Path.compile("items.0.name")
+
+lens.get(document)                 # => "Widget"
+lens.put(document, "Renamed")      # replace or create at the address
+lens.delete(document)              # remove the addressed value
+
+items = Lutaml::Path.compile("items")
+items.append(document, new_item)   # append to the collection at "items"
+items.insert(document, new_item, at: 0)
+items.merge(document, { "label" => "x" })
+----
+
+Numeric path segments address collection indices (`items.0.name`), named
+segments address model attributes and hash keys (`meta.owner`), and literal
+dots in keys are escaped (`meta.a\.b`). Concrete writes may create a missing
+final hash key or append at the end of an array, but never auto-vivify missing
+intermediate containers. Paths containing filters, patterns, or wildcards must
+match exactly one node; zero or multiple matches raise
+`Lutaml::Path::MissingPathError` or `Lutaml::Path::AmbiguousPathError`.
+Unsupported mutations raise `Lutaml::Path::WriteError`. A compiled lens
+contains no evaluated code; it is data and can be reused across roots.
+
+=== Views
+
+`Lutaml::Path.view(model, path)` returns a `Lutaml::Path::View`, and
+lutaml-model Serializable instances also respond to `model.at(path)`:
+
+[source,ruby]
+----
+view = document.at("items.0.name")
+view.value          # => "Widget"
+view.value = "New"  # edits document.items[0].name in place
+view.set("New")     # same as value=
+
+document.at("title").delete                   # deletes attribute (sets nil)
+document.at("meta.owner").delete              # removes hash key
+document.at("items.1").delete                 # removes array element
+removed = document.at("items").delete_at(1)   # removes indexed element
+
+document.at("items").append(item)             # append to collection
+document.at("items").insert(item, at: 0)      # insert at index
+document.at("items").insert(0, item)          # Array#insert-style form
+document.at("items").insert_at(0, item)       # named form
+document.at("items").delete(1)                # remove indexed element
+document.at("items.0").merge("qty" => 3)      # shallow merge
+
+document.at("items.0").at("name").value       # projected subview
+Lutaml::Path.view(plain_hash, "meta.owner")
+Lutaml::Path.view(plain_array, "0.name")
+----
+
+Views are bound to their source object: mutations apply to the underlying
+lutaml-model Serializable, Hash, or Array, so re-serializing produces the same
+result as the equivalent direct edit. A view accepts a path string, a parsed
+path, or a compiled `Lens`. Model attributes keep their model types (hash
+values assigned to typed model slots are cast), hash keys preserve existing
+symbol/string style when reused, and collection views operate only on arrays.
+
+=== Diff to patch
+
+`Lutaml::Path.patch(left, right)` builds a `Lutaml::Path::Patch` that turns
+`left` into `right`. ComparableModel models are diffed through their
+StructuralDiff entries; plain data uses the structural differ. Patches are
+sequences of compiled path-addressed `put` and `delete` operations and can be
+applied in place or serialized:
+
+[source,ruby]
+----
+patch = Lutaml::Path.patch(document_a, document_b)
+
+result = patch.apply(document_a)      # mutates and returns document_a
+Lutaml::Path.apply(document_a, patch) # same through the module API
+Lutaml::Path.apply(document_a, patch.to_h)
+
+hash = patch.to_h
+# {"version" => 1,
+#  "operations" => [{"op" => "put", "path" => "title", "value" => "New"}, ...]}
+
+Lutaml::Path::Patch.from_h(hash)
+Lutaml::Path::Patch.from_json(patch.to_json)
+patch.to_json
+
+patch.compose(another_patch)          # apply this patch, then another
+patch + another_patch
+
+Lutaml::Path::Patch.from_entries(document_a.diff(document_b))
+----
+
+Operations use `put` for add/replace and `delete` for removal, including
+nested attributes, collection indices, hash keys, added/removed collection
+elements, and nested model values. Patch values serialize to JSON-compatible
+data; symbols, dates/times, non-string-keyed hashes, and lutaml-model
+Serializable values are tagged so a patch round-trips its semantics through
+`to_h`/`from_h` and `to_json`/`from_json`. Malformed patch data raises
+`Lutaml::Path::PatchError`.
 
 == License
 
